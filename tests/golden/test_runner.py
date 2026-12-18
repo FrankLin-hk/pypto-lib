@@ -3114,6 +3114,54 @@ class TestResidentPath:
         assert rt.kinds() == ["alloc_stacked", "dispatch", "free_stacked"]
         assert rt.payloads("free_stacked")[0] is storage
 
+    def test_stacked_4d_nz_input_reuses_packed_shards(self, monkeypatch):
+        """4D logical NZ [ranks, per_rank, K, N] flattened to 5D stays resident."""
+        class Stack:
+            def __init__(self, shards, shape, worker_ids):
+                self.shards, self.full_shape, self.worker_ids = shards, shape, worker_ids
+
+            def __getitem__(self, index):
+                return self.shards[index]
+
+        packed = torch.arange(2 * 4 * 3 * 2 * 16 * 32, dtype=torch.int8).view(8, 3, 2, 16, 32)
+        unflattened = packed.view(2, 4, 3, 2, 16, 32)
+        storage = Stack(unflattened.unbind(), unflattened.shape, (0, 1))
+        rt = _ResidentRT(stacked_handle=storage)
+        rt.dc = types.SimpleNamespace(device_ids=(0, 1))
+        rt.view_tensor = lambda shard, shape, *, worker_id: shard.view(shape)
+        _stub_l3_helpers(monkeypatch)
+        dcp = _resident_dcp(rt)
+        param = types.SimpleNamespace(name="w__ssa_v0", layout="NZ", shape=tuple(packed.shape))
+        dcp._get_metadata = lambda self: ([param], [], 0)
+        runtime = types.ModuleType("pypto.runtime")
+        runtime.StackedDeviceTensor = Stack
+
+        with patch.dict(sys.modules, _resident_modules(dcp, runtime=runtime)):
+            _run_l3_resident(
+                compiled=dcp(), specs=[TensorSpec("w", list(packed.shape), packed.dtype, resident="stacked")],
+                tensors={"w": packed}, scalar_specs_eff={}, **_RESIDENT_KWARGS,
+            )
+
+        upload_shape, _, upload_host = rt.payloads("alloc_stacked")[0]
+        assert upload_shape == (2, 4, 3, 2, 16, 32)
+        assert upload_host.data_ptr() == packed.data_ptr()
+        (argument,), _ = rt.payloads("dispatch")[0]
+        assert argument.full_shape == (2, 4, 32, 96)
+        for rank in range(2):
+            logical = argument[rank]
+            blocked = argument[rank * 4:(rank + 1) * 4, 0:3, 0:2, 0:16, 0:32]
+            assert logical.shape == (4, 32, 96)
+            assert blocked.shape == (4, 3, 2, 16, 32)
+            assert logical.data_ptr() == blocked.data_ptr() == unflattened[rank].data_ptr()
+        with pytest.raises(TypeError):
+            argument[0:8, :, :, :, :]
+        with pytest.raises(TypeError):
+            argument[1:5, :, :, :, :]
+        with pytest.raises(TypeError):
+            argument[0:4, 0:1, :, :, :]
+        assert rt.kinds() == ["alloc_stacked", "dispatch", "free_stacked"]
+        assert rt.payloads("free_stacked")[0] is storage
+
     def test_run_l3_resident_pure_out_stacked_skips_zero_upload(self, monkeypatch):
         """A write-only stacked resident uses empty per-rank allocations."""
         built = []
