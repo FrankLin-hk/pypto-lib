@@ -2060,12 +2060,28 @@ def _alloc_empty_stacked_tensor(rt: Any, spec: TensorSpec) -> Any:
 
 
 def _stacked_nz_argument(rt: Any, storage: Any) -> Any:
-    """Bind packed NZ storage with logical dimensions and whole-rank blocked views."""
+    """Bind packed NZ storage with logical dimensions and whole-rank blocked views.
+
+    Supports both 3D logical NZ weights uploaded as 5D ``[ranks, Nb, Kb, 16, c0]``
+    and 4D logical NZ weights (e.g. ``[ranks, layers*experts, K, N]``) uploaded as
+    6D ``[ranks, per_rank, Nb, Kb, 16, c0]``.
+    """
     from pypto.runtime import StackedDeviceTensor
 
-    ranks, column_blocks, row_blocks, block_rows, block_cols = storage.full_shape
-    matrix = (row_blocks * block_rows, column_blocks * block_cols)
-    tail = storage.full_shape[1:]
+    *prefix, column_blocks, row_blocks, block_rows, block_cols = storage.full_shape
+    if len(prefix) == 1:
+        ranks, per_rank = prefix[0], 1
+        shard_logical = (row_blocks * block_rows, column_blocks * block_cols)
+    elif len(prefix) == 2:
+        ranks, per_rank = prefix
+        shard_logical = (per_rank, row_blocks * block_rows, column_blocks * block_cols)
+    else:
+        raise ValueError(
+            "stacked NZ storage expects 5D [ranks, Nb, Kb, 16, c0] or "
+            f"6D [ranks, per_rank, Nb, Kb, 16, c0], got {storage.full_shape}"
+        )
+    tail = (column_blocks, row_blocks, block_rows, block_cols)
+    total_batch = ranks * per_rank
 
     def shard_views(shape):
         return tuple(
@@ -2073,21 +2089,22 @@ def _stacked_nz_argument(rt: Any, storage: Any) -> Any:
             for shard, worker_id in zip(storage.shards, storage.worker_ids, strict=True)
         )
 
-    blocked = shard_views((1, *tail))
+    blocked = shard_views((per_rank, *tail))
 
     class StackedNZArgument(StackedDeviceTensor):
         def __getitem__(self, key):
-            # NZ host orchestration keeps the batch axis in a whole-rank slice.
+            # NZ host orchestration keeps the batch axis in a whole-rank slice:
+            # [rank*per_rank : (rank+1)*per_rank, 0:Nb, 0:Kb, 0:16, 0:c0].
             if isinstance(key, tuple) and len(key) == 5 and isinstance(key[0], slice):
-                start, stop, step = key[0].indices(ranks)
-                if stop == start + 1 and step == 1 and all(
+                start, stop, step = key[0].indices(total_batch)
+                if step == 1 and start % per_rank == 0 and stop == start + per_rank and all(
                     isinstance(axis, slice) and axis.indices(size) == (0, size, 1)
                     for axis, size in zip(key[1:], tail, strict=True)
                 ):
-                    return blocked[start]
+                    return blocked[start // per_rank]
             return super().__getitem__(key)
 
-    return StackedNZArgument(shard_views(matrix), (ranks, *matrix), storage.worker_ids)
+    return StackedNZArgument(shard_views(shard_logical), (ranks, *shard_logical), storage.worker_ids)
 
 
 def _readback_resident_outputs(
@@ -2216,6 +2233,7 @@ def _upload_resident_specs(
     upload: dict[str, torch.Tensor],
     packed_names: set[str],
     resident_handles: list[tuple[str, Any, bool, int]],
+    nz_names: Set[str] = frozenset(),
 ) -> None:
     """Allocate and upload *resident_specs*, grouping single-card uploads into one ordered task per worker."""
     if not resident_specs:
@@ -2226,6 +2244,8 @@ def _upload_resident_specs(
                 f"TensorSpec {s.name!r}: resident=\"stacked\" needs a pypto runtime "
                 f"exposing DistributedWorker.alloc_stacked_tensor; this runtime lacks it."
             )
+    dc = getattr(rt, "dc", None)
+    world_size = len(dc.device_ids) if dc is not None else None
 
     def _alloc_single(s: TensorSpec) -> tuple[str, Any, bool, int]:
         wid = int(s.resident)
@@ -2263,11 +2283,24 @@ def _upload_resident_specs(
         if s.resident == "stacked":
             _flush_single_batch(single_batch)
             single_batch.clear()
-            handle = (
-                _alloc_empty_stacked_tensor(rt, s)
-                if s.name in pure_out_names
-                else rt.alloc_stacked_tensor(upload[s.name])
-            )
+            if s.name in pure_out_names:
+                handle = _alloc_empty_stacked_tensor(rt, s)
+            else:
+                host = upload[s.name]
+                # Read-only 4D logical NZ weights [ranks, per_rank, K, N] arrive flattened to
+                # 5D [ranks * per_rank, Nb, Kb, 16, c0] to match the compiled artifact ABI.
+                # Unflatten axis 0 into [ranks, per_rank, ...] as a zero-copy view for upload;
+                # InOut/Out NZ readback is not supported on this flattened path.
+                if (
+                    s.name in nz_names
+                    and s.direction not in ("out", "inout")
+                    and world_size is not None
+                    and host.ndim == 5
+                    and host.shape[0] > world_size
+                    and host.shape[0] % world_size == 0
+                ):
+                    host = host.view(world_size, host.shape[0] // world_size, *host.shape[1:])
+                handle = rt.alloc_stacked_tensor(host)
             resident_handles.append((s.name, handle, True, 0))
         else:
             single_batch.append(s)
@@ -2423,15 +2456,16 @@ def _run_l3_resident(
                     external_tensors = {
                         buf.name: external_domain.tensor(buf.name) for buf in buffers
                     }
-                _upload_resident_specs(
-                    rt, resident_specs, pure_out_names, upload, packed_names, resident_handles
-                )
-                # Resident weights replace their host buffer in the arg list;
-                # everything else stays per-call IO / scalars.
                 nz_names = {
                     _strip_ssa_suffix(info.name) for info in param_infos
                     if getattr(info, "layout", None) == "NZ" and len(info.shape or ()) == 5
                 }
+                _upload_resident_specs(
+                    rt, resident_specs, pure_out_names, upload, packed_names, resident_handles,
+                    nz_names=nz_names,
+                )
+                # Resident weights replace their host buffer in the arg list;
+                # everything else stays per-call IO / scalars.
                 resident_args = {
                     name: _stacked_nz_argument(rt, handle) if stacked and name in nz_names else handle
                     for name, handle, stacked, _ in resident_handles
